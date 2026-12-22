@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="description" content="One on one with rockets, grenades, a sword or needles. Send a friend the link and fight.">
+<title>MGE Game</title>
+<meta property="og:type" content="website">
+<meta property="og:title" content="MGE Game">
+<meta property="og:description" content="One on one with rockets, grenades, a sword or needles. Send a friend the link and fight.">
+<meta property="og:url" content="https://boableybew.github.io/mge-game/">
+<meta property="og:image" content="https://boableybew.github.io/mge-game/picture.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+<style>
+	html, body { margin: 0; height: 100%; overflow: hidden; background: #14171c; }
+	#canvas { display: block; outline: none; touch-action: none; }
+	#cover {
+		position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; padding: 0 clamp(24px, 8vw, 160px);
+		background: radial-gradient(120% 90% at 78% 30%, #2a3038 0%, #14171c 70%); color: #f2ede4;
+		font: 500 clamp(16px, 1.3vw, 22px)/1.45 Bahnschrift, "DIN Alternate", "Segoe UI", system-ui, sans-serif; transition: opacity 0.35s;
+	}
+	#cover.gone { opacity: 0; pointer-events: none; }
+	h1 { margin: 0; font-size: clamp(72px, 9vw, 150px); line-height: 1; font-weight: 700; font-stretch: 75%; letter-spacing: 0.01em; }
+	#cover p { margin: 0; max-width: 40em; }
+	#line { color: #ffc45a; font-weight: 600; }
+	#bar { width: min(420px, 100%); height: 8px; margin: 40px 0 14px; border-radius: 4px; background: #ffffff1a; overflow: hidden; }
+	#bar i { display: block; height: 100%; border-radius: 4px; background: #e8542b; transform-origin: left; transform: scaleX(0); }
+	#bar.busy i { width: 30%; transform: none; animation: busy 1.1s ease-in-out infinite alternate; }
+	@keyframes busy { to { transform: translateX(233%); } }
+	#text { min-height: 3em; color: #9ea8b1; white-space: pre-line; }
+	#again {
+		align-self: flex-start; margin-top: 18px; padding: 12px 26px; border: 0; border-radius: 8px; background: #e8542b; color: #fff;
+		font: inherit; font-weight: 600; cursor: pointer;
+	}
+	#again:hover, #again:focus-visible { background: #ee7352; outline: 2px solid #ffc45a; }
+	#cover a { position: absolute; right: 24px; bottom: 18px; color: #9ea8b1; font-size: 14px; }
+	[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0"></canvas>
+<div id="cover">
+	<h1>MGE</h1>
+	<p id="line">Four ways to fly, one opponent.</p>
+	<div id="bar"><i></i></div>
+	<p id="text" role="status">Loading</p>
+	<button id="again" hidden>Reload</button>
+	<a href="licences.txt" target="_blank" rel="noopener">Licences</a>
+</div>
+<noscript>This game needs JavaScript.</noscript>
+<script src="engine.33c94cb317.js"></script>
+<script>
+// The page around the game. What is in here cannot be done from inside the game: things that browsers do
+// differently from Windows, and things that only a page can ask of the browser. The game talks to it through
+// window.mge (see app/browser.gd).
+(() => {
+'use strict';
+const canvas = document.getElementById('canvas');
+const cover = document.getElementById('cover');
+const say = (text) => { document.getElementById('text').textContent = text; };
+const kept = (key) => { try { return localStorage.getItem(key); } catch { return null; } };        // not every browser keeps things
+let over = false;
+
+
+// --- shaders -----------------------------------------------------------------------------------------
+
+// Building a shader program takes up to half a second, and the game stands still for that long. The engine
+// builds each one when it is first needed: hundreds of pictures too late, for example at the first explosion.
+// So there is a list of all the programs that the game draws with (tools/web/programs.mjs makes it), and the
+// page builds them while everything else is still loading, many at the same time where the browser can do that.
+// When the engine comes to build one, it is handed the finished one.
+let prepared = Promise.resolve();
+{
+	const GL = WebGL2RenderingContext.prototype, raw = {};
+	for (const name of ['createShader', 'shaderSource', 'compileShader', 'attachShader', 'deleteShader', 'createProgram', 'transformFeedbackVaryings', 'linkProgram',
+			'getProgramParameter', 'getShaderParameter', 'getShaderInfoLog', 'deleteProgram'])
+		raw[name] = GL[name];
+	const finished = new Map(), asked = new Set();
+	const NEVER = ['#version 300 es\nvoid main() { gl_Position = vec4(0.0); }', '#version 300 es\nprecision lowp float;\nout vec4 c;\nvoid main() { c = vec4(0.0); }'];
+	let never = null;
+
+	function mend(text, vertex) {
+		// To begin with, the engine builds every material for a place with all kinds of lights at once. This game
+		// has no such place, so nothing is ever drawn with these programs, and an empty one will do.
+		if (text.includes('MAX_LIGHT_DATA_STRUCTS') && !text.includes('#define DISABLE_LIGHT_AREA\n'))
+			return NEVER[vertex ? 0 : 1];
+		// Every shape is drawn three times: its depth, its colour, the sunlight on it. Firefox does not get exactly
+		// the same place three times, which left scratches all over the weapon. A hair closer to the viewer each
+		// time (0.01 % of the distance), nothing is lost.
+		if (/#define (MODE_RENDER_DEPTH|RENDER_SHADOWS)/.test(text))
+			return text;
+		const hair = (/#define BASE_PASS/.test(text) ? '1.0' : '2.0') + ' * (0.0001 * (gl_Position.z + gl_Position.w) + 0.0000002 * gl_Position.w)';
+		return text.replace('\tgl_Position = clip_position;\n', (line) => `${line}\tgl_Position.z += ${hair};\n`);
+	}
+
+	function build(gl, program, vertex, fragment, feedback) {
+		for (const [type, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+			const shader = raw.createShader.call(gl, type);
+			raw.shaderSource.call(gl, shader, text);
+			raw.compileShader.call(gl, shader);
+			raw.attachShader.call(gl, program, shader);
+			raw.deleteShader.call(gl, shader);                 // it goes when the program goes
+		}
+		if (feedback)
+			raw.transformFeedbackVaryings.call(gl, program, ...feedback);
+		raw.linkProgram.call(gl, program);
+		return program;
+	}
+
+	// The engine makes two shaders and joins them to a program. Only then is it clear which one it wants.
+	GL.createShader = function (type) {
+		return Object.assign(raw.createShader.call(this, type), { vertex: type === this.VERTEX_SHADER });
+	};
+	GL.shaderSource = (shader, text) => { shader.text = mend(text, shader.vertex); };
+	GL.compileShader = () => {};
+	GL.getShaderParameter = function (shader, what) {
+		return what === this.COMPILE_STATUS || raw.getShaderParameter.call(this, shader, what);
+	};
+	GL.attachShader = (program, shader) => { program[shader.vertex ? 'vertex' : 'fragment'] = shader.text; };
+	GL.transformFeedbackVaryings = (program, ...feedback) => { program.feedback = feedback; };
+	GL.linkProgram = function (program) {
+		const { vertex, fragment, feedback } = program, name = vertex + fragment + feedback;
+		if (vertex === NEVER[0]) {
+			never ||= build(this, raw.createProgram.call(this), ...NEVER);
+			program.real = never;
+			return;
+		}
+		window.TEST?.program?.(vertex, fragment, feedback);
+		asked.add(name);
+		if (finished.has(name)) {
+			program.real = finished.get(name);
+			finished.delete(name);                               // everybody who asks needs one of their own
+		} else {
+			build(this, program, vertex, fragment, feedback);
+			if (!raw.getProgramParameter.call(this, program, this.LINK_STATUS))
+				console.error('A shader does not work.', ...this.getAttachedShaders(program).map((s) => raw.getShaderInfoLog.call(this, s)));
+		}
+	};
+	GL.deleteProgram = function (program) {
+		if (program?.real && program.real !== never)
+			raw.deleteProgram.call(this, program.real);
+		raw.deleteProgram.call(this, program);
+	};
+	for (const name of ['useProgram', 'getProgramParameter', 'getProgramInfoLog', 'getUniformLocation', 'getActiveUniform', 'getActiveUniforms', 'getUniformIndices',
+			'getUniformBlockIndex', 'uniformBlockBinding', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'getAttribLocation', 'getActiveAttrib', 'getUniform', 'validateProgram']) {
+		const old = GL[name];
+		GL[name] = function (program, ...rest) { return old.call(this, program?.real || program, ...rest); };
+	}
+
+	const pause = () => new Promise((go) => setTimeout(go));
+	prepared = (async () => {
+		const got = await fetch('programs.b583150c67.bin');
+		if (!got.ok)
+			return;
+		const { lines, programs, looks } = await new Response(got.body.pipeThrough(new DecompressionStream('gzip'))).json();
+		const text = (runs) => {
+			const out = [];
+			for (let i = 0; i < runs.length; i += 2)
+				for (let j = 0; j < runs[i + 1]; j++)
+					out.push(lines[runs[i] + j]);
+			return out.join('\n');
+		};
+		// The engine asks for the same one later and gets it. It draws into a picture of its own and copies that here.
+		const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+		if (!gl)
+			return;
+		for (const name of gl.getSupportedExtensions())
+			if (!/lose_context|debug/.test(name))
+				gl.getExtension(name);
+		const many = gl.getExtension('KHR_parallel_shader_compile');
+		let n = 0;
+		for (const [v, f, feedback] of (looks[kept('look')] || looks[21]).map((i) => programs[i])) {
+			const vertex = text(v), fragment = text(f), name = vertex + fragment + (feedback || undefined);
+			if (asked.has(name) || finished.has(name))
+				continue;
+			finished.set(name, build(gl, raw.createProgram.call(gl), vertex, fragment, feedback));
+			if (many ? ++n % 6 === 0 : true)
+				await pause();
+			if (!many) {                                          // one after the other, so that the page can go on in between
+				const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+				gl.flush();
+				while (gl.getSyncParameter(sync, gl.SYNC_STATUS) !== gl.SIGNALED && !gl.isContextLost())
+					await pause();
+				gl.deleteSync(sync);
+			}
+		}
+		for (const program of many ? [...finished.values()] : [])
+			while (!raw.getProgramParameter.call(gl, program, many.COMPLETION_STATUS_KHR) && !gl.isContextLost())
+				await pause();
+	})().catch((e) => console.warn('programs.bin: ' + e));
+}
+
+// tools/web/pack.mjs shrinks the big files and lists them here: name -> what to load instead.
+const PACKED = {"index.wasm":"engine.9ed8564318.bin","index.pck":"game.ef63a90a81.bin"};
+{
+	const old = window.fetch;
+	window.fetch = async (what, ...rest) => {
+		const name = String(what.url || what);
+		if (!PACKED[name])
+			return old.call(window, what, ...rest);
+		const r = await old.call(window, PACKED[name], ...rest);
+		return r.ok ? new Response(r.body.pipeThrough(new DecompressionStream('gzip')),
+			{ headers: { 'Content-Type': name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream' } }) : r;
+	};
+}
+
+
+// --- sound -------------------------------------------------------------------------------------------
+
+let speaker = null;
+const loops = [];        // how many seconds the sounds last that go round and round
+{
+	const sounds = window.AudioContext.prototype.__proto__;      // BaseAudioContext, which older browsers do not name
+
+	// The engine copies a sound every time it plays it. It gets the sound itself instead: reading one hands out
+	// nothing, and the new one it asks for next is the one it just read.
+	const NOTHING = new Float32Array(0);
+	const create = sounds.createBuffer;
+	let read = null;
+	AudioBuffer.prototype.getChannelData = function () {
+		read = this;
+		return NOTHING;
+	};
+	sounds.createBuffer = function (...a) {
+		const b = read || create.apply(this, a);
+		read = null;
+		return b;
+	};
+
+	// It starts loops again when they have ended, which leaves a gap. The browser can do that without one.
+	// Nothing is heard before the first click on the page. What would have been over by then is skipped, or it
+	// would all come at once with that click.
+	const start = AudioBufferSourceNode.prototype.start;
+	AudioBufferSourceNode.prototype.start = function (when, offset, ...rest) {
+		const long = this.buffer ? this.buffer.duration : 0;
+		this.loop = loops.some((s) => Math.abs(s - long) < 0.002);
+		return start.call(this, when, this.loop || this.context.state === 'running' ? offset : long, ...rest);
+	};
+
+	// It has every single sound report its position 375 times a second. Nobody asks for that.
+	const Worklet = window.AudioWorkletNode;
+	window.AudioWorkletNode = function (context, name, ...rest) {
+		if (name !== 'godot-position-reporting-processor')
+			return new Worklet(context, name, ...rest);
+		return Object.assign(new GainNode(context), { port: { postMessage() {} }, parameters: new Map([['reset', { setValueAtTime() {} }]]) });
+	};
+
+	// And the limiter that keeps many sounds at once from crackling only works on Windows. This one takes its place.
+	const connect = AudioNode.prototype.connect;
+	let door = null;
+	AudioNode.prototype.connect = function (to, ...rest) {
+		if (to !== this.context.destination)
+			return connect.call(this, to, ...rest);
+		if (!door) {
+			speaker = this.context;
+			door = new DynamicsCompressorNode(speaker, { threshold: -3, knee: 0, ratio: 20, attack: 0.001, release: 0.1 });
+			const out = new GainNode(speaker, { gain: 10 ** (-3 * 0.95 * 0.6 / 20) });     // a compressor adds this much by itself
+			connect.call(connect.call(door, out), speaker.destination);
+		}
+		return connect.call(this, door, ...rest);
+	};
+}
+
+
+// --- going on while nobody looks ---------------------------------------------------------------------
+
+// A hidden page gets no pictures to draw, and a match would stand still for both players. A worker's clock goes
+// on, so that calls the game instead, but only while the game asks for it.
+let awake = false;
+{
+	const ask = window.requestAnimationFrame.bind(window);
+	const clock = new Worker(URL.createObjectURL(new Blob(['let t; onmessage = (e) => { clearInterval(t); if (e.data) t = setInterval(() => postMessage(0), 16); }'])));
+	let queue = [], asked = false;
+	const run = () => {
+		const now = queue;
+		queue = [];
+		for (const f of now)
+			f(performance.now());
+	};
+	window.requestAnimationFrame = (f) => {
+		queue.push(f);
+		if (!asked) {
+			asked = true;
+			ask(() => {
+				asked = false;
+				run();
+			});
+		}
+		return 0;
+	};
+	clock.onmessage = () => {
+		if (document.hidden && awake)
+			run();
+	};
+	document.addEventListener('visibilitychange', () => {
+		clock.postMessage(document.hidden);
+		if (!speaker)
+			return;
+		if (!document.hidden)
+			speaker.resume();
+		else if (!awake)
+			speaker.suspend();
+	});
+}
+
+
+// --- mouse and keys ----------------------------------------------------------------------------------
+
+let wants_mouse = false;       // the game would like to have the mouse. Browsers only give it away after a click.
+let guarded = false;           // leaving the page now would end a match
+
+{
+	// Straight from the mouse, without the acceleration that Windows adds. Not every system can do that.
+	const old = Element.prototype.requestPointerLock;
+	Element.prototype.requestPointerLock = async function () {
+		try {
+			await old.call(this, { unadjustedMovement: true });
+		} catch (e) {
+			if (e.name === 'NotSupportedError')
+				await old.call(this).catch?.(() => {});
+		}
+	};
+}
+
+const catch_mouse = () => {
+	if (wants_mouse && !document.pointerLockElement && !over)
+		canvas.requestPointerLock();
+};
+
+async function fullscreen() {
+	if (document.fullscreenElement)
+		return document.exitFullscreen();
+	try {
+		await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+		catch_mouse();
+		await navigator.keyboard?.lock?.();      // Edge and Chrome: now even Ctrl + W and Escape belong to the game
+	} catch { /* not allowed here, so it stays a window */ }
+}
+
+window.addEventListener('mousedown', (e) => {
+	if (e.target === canvas)
+		catch_mouse();
+	if (e.button > 2)
+		e.preventDefault();
+}, true);
+for (const type of ['mouseup', 'auxclick'])                   // the side buttons would go back to the page before
+	window.addEventListener(type, (e) => { if (e.button > 2) e.preventDefault(); }, true);
+window.addEventListener('contextmenu', (e) => e.preventDefault(), true);
+window.addEventListener('wheel', (e) => { if (!cover.isConnected || e.ctrlKey) e.preventDefault(); }, { capture: true, passive: false });
+window.addEventListener('keydown', (e) => {
+	const command = e.ctrlKey || e.metaKey;
+	if (e.code === 'F11') {
+		e.preventDefault();
+		e.stopImmediatePropagation();
+		if (!e.repeat)
+			fullscreen();
+	} else if (command && e.code === 'KeyV') {
+		e.stopImmediatePropagation();                         // so that the browser hands over what was copied, see "paste"
+	} else if (!guarded && (e.code === 'F5' || e.code === 'F12' || (command && ['KeyR', 'KeyL', 'KeyT', 'KeyN', 'KeyW', 'KeyI', 'KeyJ', 'Tab'].includes(e.code)))) {
+		e.stopImmediatePropagation();                         // the browser's own keys keep working while nothing is at stake
+	} else if (document.activeElement !== canvas && !cover.isConnected) {
+		canvas.focus();
+	}
+}, true);
+window.addEventListener('beforeunload', (e) => {
+	if (guarded && !over)
+		e.preventDefault();
+});
+let pasted = '';
+window.addEventListener('paste', (e) => { pasted = e.clipboardData?.getData('text') || ''; });
+
+
+// --- what the game asks for --------------------------------------------------------------------------
+
+let leaving = null;
+let blink = 0, calm = '';
+document.addEventListener('visibilitychange', () => {
+	if (!document.hidden && blink) {
+		clearInterval(blink);
+		blink = 0;
+		document.title = calm;
+	}
+});
+window.addEventListener('pagehide', () => leaving?.());
+
+window.mge = {
+	/** The first picture is there. */
+	async ready() {
+		await prepared;
+		cover.classList.add('gone');
+		setTimeout(() => cover.remove(), 400);
+		canvas.focus();
+	},
+	/** The code behind the # of the address, if somebody was sent here with one. */
+	room: () => decodeURIComponent(location.hash.slice(1)),
+	set_room(code) {
+		history.replaceState(null, '', code ? '#' + code : location.pathname + location.search);
+	},
+	link: (code) => location.href.split('#')[0] + '#' + code,
+	async copy(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch {
+			const box = document.body.appendChild(Object.assign(document.createElement('textarea'), { value: text }));
+			box.select();
+			document.execCommand('copy');
+			box.remove();
+			canvas.focus();
+		}
+	},
+	/** What was pasted since the last time. */
+	pasted() {
+		const text = pasted;
+		pasted = '';
+		return text;
+	},
+	want_mouse(on) {
+		wants_mouse = on;
+	},
+	guard(on) {
+		guarded = on;
+	},
+	stay_awake(on) {
+		awake = on;
+	},
+	hidden: () => document.hidden,
+	fullscreen,
+	is_fullscreen: () => document.fullscreenElement !== null,
+	/** Get someone who is in another tab to look here. */
+	call(text) {
+		if (!document.hidden)
+			return;
+		if (!blink)
+			calm = document.title;
+		clearInterval(blink);
+		document.title = text;
+		blink = setInterval(() => { document.title = document.title === text ? calm : text; }, 1000);
+	},
+	/** Which graphics settings are on: they need other shaders. */
+	look(name) {
+		try {
+			localStorage.setItem('look', name);
+		} catch { /* then the next start has the usual ones ready */ }
+	},
+	loops: (seconds) => { loops.push(seconds); },
+	on_leave(f) {
+		leaving = f;
+	},
+};
+
+
+// --- loading -----------------------------------------------------------------------------------------
+
+function fail(text, why) {
+	if (over)
+		return;
+	over = true;
+	if (why)
+		console.error(why);
+	document.exitPointerLock();
+	document.body.append(cover);
+	cover.classList.remove('gone');
+	document.getElementById('bar').hidden = true;
+	document.getElementById('again').hidden = false;
+	say(text);
+}
+document.getElementById('again').onclick = () => location.reload();
+canvas.addEventListener('webglcontextlost', () => fail('The graphics card was reset, and the game cannot go on from there.'));
+window.addEventListener('error', (e) => {
+	if (e.error instanceof WebAssembly.RuntimeError || /Aborted\(/.test(e.message))
+		fail('The game ran into a problem and had to stop.', e.error);
+});
+
+const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":48241880,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const missing = Engine.getMissingFeatures({ threads: false });
+const bar = document.getElementById('bar');
+if (missing.length || !window.DecompressionStream) {
+	fail('This browser cannot run the game. A current Edge, Chrome or Firefox on a PC can.\n' + missing.join('\n'));
+} else {
+	if (matchMedia('(hover: none) and (pointer: coarse)').matches)
+		document.getElementById('line').textContent = 'This game needs a mouse and a keyboard.';
+	config.args = (config.args || []).concat(window.TEST?.args || []);
+	config.onExit = (code) => {
+		window.TEST?.exit?.(code);
+		fail('The game was closed.');
+	};
+	config.onProgress = (loaded, total) => {
+		if (loaded < total) {
+			bar.firstChild.style.transform = `scaleX(${loaded / total})`;
+			say(`Loading, ${Math.floor(loaded / total * 100)} %`);
+		} else {
+			bar.className = 'busy';
+			bar.firstChild.style.transform = '';
+			say('Starting. This takes a few seconds.');
+		}
+	};
+	new Engine(config).startGame().then(() => window.TEST?.started?.(), (e) => fail('The game could not be loaded. Check your connection and try again.', e));
+}
+})();
+</script>
+</body>
+</html>
+
