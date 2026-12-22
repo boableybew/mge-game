@@ -65,6 +65,7 @@ const canvas = document.getElementById('canvas');
 const cover = document.getElementById('cover');
 const say = (text) => { document.getElementById('text').textContent = text; };
 const kept = (key) => { try { return localStorage.getItem(key); } catch { return null; } };        // not every browser keeps things
+const keep = (key, value) => { try { localStorage.setItem(key, value); } catch { /* then it is the usual again the next time */ } };
 let over = false;
 
 
@@ -197,7 +198,7 @@ let prepared = Promise.resolve();
 }
 
 // tools/web/pack.mjs shrinks the big files and lists them here: name -> what to load instead.
-const PACKED = {"index.wasm":"engine.9ed8564318.bin","index.pck":"game.ef63a90a81.bin"};
+const PACKED = {"index.wasm":"engine.9ed8564318.bin","index.pck":"game.9cb530a765.bin"};
 {
 	const old = window.fetch;
 	window.fetch = async (what, ...rest) => {
@@ -314,41 +315,114 @@ let awake = false;
 
 let wants_mouse = false;       // the game would like to have the mouse. Browsers only give it away after a click.
 let guarded = false;           // leaving the page now would end a match
+const playing = () => wants_mouse && !!document.pointerLockElement;                  // every key is meant for the game
+const busy = () => guarded || playing();
+
+// In a window Ctrl + W closes the page, and no page can do anything about that. Who crouches with Ctrl presses it
+// all the time. In full screen it goes to the game, so that is where the game goes when somebody starts to play,
+// unless they said that they want a window.
+let full = kept('full') !== 'no';
+let refused = 0;
+let locking = null, switching = null;      // promises, while the browser is about to hand over the mouse or the screen
+
+const change = (how) => {
+	switching ??= Promise.race([how(), new Promise((go) => setTimeout(go, 4000))]).catch(() => {}).then(() => { switching = null; });
+};
+
+function enter_fullscreen() {
+	if (document.fullscreenElement || over || navigator.userActivation?.isActive === false)       // without a click it is not allowed
+		return;
+	change(async () => {
+		// Firefox keeps Ctrl + W and Escape for itself unless it is asked for them. The others do not know the question.
+		const root = document.documentElement, options = { navigationUI: 'hide' };
+		try {
+			await root.requestFullscreen({ ...options, keyboardLock: 'browser' }).catch((e) => {
+				if (e.name === 'NotSupportedError')
+					return root.requestFullscreen(options);
+				throw e;
+			});
+			refused = 0;
+		} catch {
+			full = full && ++refused < 2;                // it is not allowed here, so it stays a window
+			return;
+		}
+		// Edge and Chrome only keep Escape. Asking for all keys would also take Alt + Tab away from the player.
+		await navigator.keyboard?.lock?.(['Escape']);
+	});
+}
+
+document.addEventListener('fullscreenchange', () => {
+	if (!document.fullscreenElement && !switching)
+		full = false;                                // the player held Escape or pressed F11: a window, until they ask for more
+});
 
 {
-	// Straight from the mouse, without the acceleration that Windows adds. Not every system can do that.
 	const old = Element.prototype.requestPointerLock;
-	Element.prototype.requestPointerLock = async function () {
+	const lock = async () => {
+		await switching;
 		try {
-			await old.call(this, { unadjustedMovement: true });
+			// Straight from the mouse, without the acceleration that Windows adds. Not every system can do that.
+			await old.call(canvas, { unadjustedMovement: true });
 		} catch (e) {
 			if (e.name === 'NotSupportedError')
-				await old.call(this).catch?.(() => {});
+				await old.call(canvas);
 		}
+	};
+	// First the mouse, then the screen: Edge gives the mouse away only right after a click, and full screen uses that up.
+	Element.prototype.requestPointerLock = function () {
+		locking ??= lock().catch(() => {}).then(() => {
+			locking = null;
+			if (wants_mouse && full)
+				enter_fullscreen();
+		});
+		return locking;
 	};
 }
 
 const catch_mouse = () => {
-	if (wants_mouse && !document.pointerLockElement && !over)
+	if (!wants_mouse || over)
+		return;
+	if (!document.pointerLockElement)
 		canvas.requestPointerLock();
+	else if (full)
+		enter_fullscreen();
 };
 
+/** The button in the menu, and F11 where the browser leaves that to us. The game remembers which one it was. */
 async function fullscreen() {
-	if (document.fullscreenElement)
-		return document.exitFullscreen();
-	try {
-		await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
-		catch_mouse();
-		await navigator.keyboard?.lock?.();      // Edge and Chrome: now even Ctrl + W and Escape belong to the game
-	} catch { /* not allowed here, so it stays a window */ }
+	full = !document.fullscreenElement;
+	keep('full', full ? 'yes' : 'no');
+	await null;                                      // the menu may ask for the mouse in the same breath, and that comes first
+	await locking;
+	if (full)
+		enter_fullscreen();
+	else
+		change(() => document.exitFullscreen());
+	await switching;
+	catch_mouse();                                   // in case it got lost on the way
 }
 
+// Keys and buttons that are let go while another window has the keyboard, or a question of the browser. The engine
+// never hears of that, and the player would go on walking for good. So the page lets go of them.
+const down = new Map();        // code of the key or number of the button -> what to say when it is let go
+const let_go = () => {
+	for (const up of [...down.values()])
+		canvas.dispatchEvent(up());
+	down.clear();
+};
+window.addEventListener('blur', let_go);
+window.addEventListener('keydown', ({ code, key }) => down.set(code, () => new KeyboardEvent('keyup', { code, key, bubbles: true })), true);
+window.addEventListener('keyup', (e) => down.delete(e.code), true);
+
 window.addEventListener('mousedown', (e) => {
+	const { button } = e;
+	down.set(button, () => new MouseEvent('mouseup', { button, bubbles: true }));
 	if (e.target === canvas)
 		catch_mouse();
-	if (e.button > 2)
+	if (button > 2)
 		e.preventDefault();
 }, true);
+window.addEventListener('mouseup', (e) => down.delete(e.button), true);
 for (const type of ['mouseup', 'auxclick'])                   // the side buttons would go back to the page before
 	window.addEventListener(type, (e) => { if (e.button > 2) e.preventDefault(); }, true);
 window.addEventListener('contextmenu', (e) => e.preventDefault(), true);
@@ -360,17 +434,22 @@ window.addEventListener('keydown', (e) => {
 		e.stopImmediatePropagation();
 		if (!e.repeat)
 			fullscreen();
-	} else if (command && e.code === 'KeyV') {
+	} else if (command && e.code === 'KeyV' && !playing()) {
 		e.stopImmediatePropagation();                         // so that the browser hands over what was copied, see "paste"
-	} else if (!guarded && (e.code === 'F5' || e.code === 'F12' || (command && ['KeyR', 'KeyL', 'KeyT', 'KeyN', 'KeyW', 'KeyI', 'KeyJ', 'Tab'].includes(e.code)))) {
+	} else if (!busy() && (e.code === 'F5' || e.code === 'F12' || (command && ['KeyR', 'KeyL', 'KeyT', 'KeyN', 'KeyW', 'KeyI', 'KeyJ', 'Tab'].includes(e.code)))) {
 		e.stopImmediatePropagation();                         // the browser's own keys keep working while nothing is at stake
 	} else if (document.activeElement !== canvas && !cover.isConnected) {
 		canvas.focus();
 	}
 }, true);
 window.addEventListener('beforeunload', (e) => {
-	if (guarded && !over)
-		e.preventDefault();
+	if (!busy() || over)
+		return;
+	e.preventDefault();
+	setTimeout(() => {                               // whoever stays finds the menu open, as always when the mouse is gone
+		let_go();
+		document.exitPointerLock();
+	});
 });
 let pasted = '';
 window.addEventListener('paste', (e) => { pasted = e.clipboardData?.getData('text') || ''; });
@@ -432,6 +511,7 @@ window.mge = {
 	hidden: () => document.hidden,
 	fullscreen,
 	is_fullscreen: () => document.fullscreenElement !== null,
+	is_switching: () => switching !== null || locking !== null,
 	/** Get someone who is in another tab to look here. */
 	call(text) {
 		if (!document.hidden)
@@ -443,11 +523,7 @@ window.mge = {
 		blink = setInterval(() => { document.title = document.title === text ? calm : text; }, 1000);
 	},
 	/** Which graphics settings are on: they need other shaders. */
-	look(name) {
-		try {
-			localStorage.setItem('look', name);
-		} catch { /* then the next start has the usual ones ready */ }
-	},
+	look: (name) => keep('look', name),
 	loops: (seconds) => { loops.push(seconds); },
 	on_leave(f) {
 		leaving = f;
@@ -477,7 +553,7 @@ window.addEventListener('error', (e) => {
 		fail('The game ran into a problem and had to stop.', e.error);
 });
 
-const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":48241880,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":48242376,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const missing = Engine.getMissingFeatures({ threads: false });
 const bar = document.getElementById('bar');
 if (missing.length || !window.DecompressionStream) {
